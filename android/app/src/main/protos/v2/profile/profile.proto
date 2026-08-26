@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package profile;
+option go_package = "github.com/hiddify/hiddify-core/v2/profile";
+option java_package = "com.hiddify.core.api.v2.profile";
+import "v2/hiddifyoptions/hiddify_options.proto";
+
+message ProfileEntity {
+  string id = 1;
+
+  string name = 3;
+  string url = 4;
+  int64 last_update = 5;
+  ProfileOptions options = 6;
+  SubscriptionInfo sub_info = 7;
+  hiddifyoptions.HiddifyOptions override_hiddify_options = 8;
+}
+
+message ProfileOptions {
+  int64 update_interval = 1;
+}
+
+message SubscriptionInfo {
+  int64 upload = 1;
+  int64 download = 2;
+  int64 total = 3;
+  int64 expire = 4;
+  string web_page_url = 5;
+  string support_url = 6;
+}

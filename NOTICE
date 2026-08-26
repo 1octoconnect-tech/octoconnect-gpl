@@ -1,0 +1,21 @@
+OctoConnect — GPL components
+Copyright (C) 2026 OctoConnect
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See the LICENSE file for the full text.
+
+This work embeds and is derived in part from the following projects:
+
+  hiddify-core   https://github.com/hiddify/hiddify-core   GPL-3.0
+  hiddify-app    https://github.com/hiddify/hiddify-app    GPL-3.0
+  sing-box       https://github.com/SagerNet/sing-box      GPL-3.0
+
+The Android service layer under android/app/src/main/kotlin/com/hiddify/hiddify/
+is derived from hiddify-app and retains its original package namespace.
+
+The following file is third-party code under a separate, compatible license:
+
+  android/app/src/main/kotlin/com/hiddify/hiddify/utils/GrpcProvider.kt
+      Copyright (C) 2019 Square, Inc. — Apache License, Version 2.0

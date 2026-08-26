@@ -1,0 +1,8 @@
+--- a/platform/mobile/mobile.go
++++ b/platform/mobile/mobile.go
+@@ StartService @@
+ 	hcore.StartService(libbox.BaseContext(nil), &hcore.StartRequest{
+ 		ConfigPath:    configPath,
+ 		ConfigContent: configContent,
++		EnableRawConfig: true,
+ 	})

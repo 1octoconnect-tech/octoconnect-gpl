@@ -1,0 +1,7 @@
+# Build artifacts
+hiddify-core/
+*.xcframework
+*.aar
+build/
+.gradle/
+DerivedData/
