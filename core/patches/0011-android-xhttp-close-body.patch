@@ -1,0 +1,14 @@
+diff --git a/transport/v2rayxhttp/dialer.go b/transport/v2rayxhttp/dialer.go
+index 300a15a..598924b 100644
+--- a/transport/v2rayxhttp/dialer.go
++++ b/transport/v2rayxhttp/dialer.go
+@@ -69,6 +69,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, body i
+ 			if !uploadOnly { // stream-down is enough
+ 				c.closed = true
+ 			}
++			if closer, isCloser := body.(io.Closer); isCloser && body != nil {
++				closer.Close()
++			}
+ 			gotConn.Close()
+ 			wrc.Close()
+ 			return

@@ -1,0 +1,91 @@
+diff --git a/hysteria2/client.go b/hysteria2/client.go
+index 08f6ff6..2afbb81 100644
+--- a/hysteria2/client.go
++++ b/hysteria2/client.go
+@@ -65,8 +65,13 @@ type Client struct {
+ 
+ 	connAccess sync.Mutex
+ 	conn       *clientQUICConnection
++	dialing    chan struct{}
++	failedAt   time.Time
++	lastErr    error
+ }
+ 
++const failFastWindow = 3 * time.Second
++
+ func NewClient(options ClientOptions) (*Client, error) {
+ 	quicConfig := &quic.Config{
+ 		DisablePathMTUDiscovery:        !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
+@@ -75,8 +80,8 @@ func NewClient(options ClientOptions) (*Client, error) {
+ 		MaxStreamReceiveWindow:         hysteria.DefaultStreamReceiveWindow,
+ 		InitialConnectionReceiveWindow: hysteria.DefaultConnReceiveWindow,
+ 		MaxConnectionReceiveWindow:     hysteria.DefaultConnReceiveWindow,
+-		MaxIdleTimeout:                 hysteria.DefaultMaxIdleTimeout,
+-		KeepAlivePeriod:                hysteria.DefaultKeepAlivePeriod,
++		MaxIdleTimeout:                 12 * time.Second,
++		KeepAlivePeriod:                4 * time.Second,
+ 	}
+ 	if len(options.TLSConfig.NextProtos()) == 0 {
+ 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
+@@ -108,17 +113,43 @@ func NewClient(options ClientOptions) (*Client, error) {
+ }
+ 
+ func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
+-	c.connAccess.Lock()
+-	defer c.connAccess.Unlock()
+-	conn := c.conn
+-	if conn != nil && conn.active() {
+-		return conn, nil
+-	}
+-	conn, err := c.offerNew(ctx)
+-	if err != nil {
+-		return nil, err
++	for {
++		c.connAccess.Lock()
++		if conn := c.conn; conn != nil && conn.active() {
++			c.connAccess.Unlock()
++			return conn, nil
++		}
++		if c.lastErr != nil && time.Since(c.failedAt) < failFastWindow {
++			err := c.lastErr
++			c.connAccess.Unlock()
++			return nil, E.Cause(err, "hysteria2: server unreachable (fail fast)")
++		}
++		if wait := c.dialing; wait != nil {
++			c.connAccess.Unlock()
++			select {
++			case <-wait:
++				continue
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			}
++		}
++		done := make(chan struct{})
++		c.dialing = done
++		c.connAccess.Unlock()
++
++		conn, err := c.offerNew(ctx)
++
++		c.connAccess.Lock()
++		c.dialing = nil
++		if err != nil {
++			c.failedAt, c.lastErr = time.Now(), err
++		} else {
++			c.conn, c.lastErr = conn, nil
++		}
++		close(done)
++		c.connAccess.Unlock()
++		return conn, err
+ 	}
+-	return conn, nil
+ }
+ 
+ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
+@@ -208,7 +239,6 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
+ 	if !c.udpDisabled {
+ 		go c.loopMessages(conn)
+ 	}
+-	c.conn = conn
+ 	return conn, nil
+ }
+ 

@@ -1,0 +1,102 @@
+diff --git a/common/bufio/cache.go b/common/bufio/cache.go
+index ce62d4d..bd9fcb0 100644
+--- a/common/bufio/cache.go
++++ b/common/bufio/cache.go
+@@ -3,6 +3,7 @@ package bufio
+ import (
+ 	"io"
+ 	"net"
++	"sync"
+ 
+ 	"github.com/sagernet/sing/common/buf"
+ 	M "github.com/sagernet/sing/common/metadata"
+@@ -151,10 +152,19 @@ func (r *CachedReader) Close() error {
+ 
+ type CachedPacketConn struct {
+ 	N.PacketConn
++	access      sync.Mutex
+ 	buffer      *buf.Buffer
+ 	destination M.Socksaddr
+ }
+ 
++func (c *CachedPacketConn) takeBuffer() *buf.Buffer {
++	c.access.Lock()
++	defer c.access.Unlock()
++	buffer := c.buffer
++	c.buffer = nil
++	return buffer
++}
++
+ func NewCachedPacketConn(conn N.PacketConn, buffer *buf.Buffer, destination M.Socksaddr) *CachedPacketConn {
+ 	buffer.IncRef()
+ 	return &CachedPacketConn{
+@@ -165,25 +175,24 @@ func NewCachedPacketConn(conn N.PacketConn, buffer *buf.Buffer, destination M.So
+ }
+ 
+ func (c *CachedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+-	if c.buffer != nil {
+-		_, err = buffer.ReadOnceFrom(c.buffer)
++	if cached := c.takeBuffer(); cached != nil {
++		_, err = buffer.ReadOnceFrom(cached)
++		cached.DecRef()
++		cached.Release()
+ 		if err != nil {
+ 			return M.Socksaddr{}, err
+ 		}
+-		c.buffer.DecRef()
+-		c.buffer.Release()
+-		c.buffer = nil
+ 		return c.destination, nil
+ 	}
+ 	return c.PacketConn.ReadPacket(buffer)
+ }
+ 
+ func (c *CachedPacketConn) ReadCachedPacket() *N.PacketBuffer {
+-	buffer := c.buffer
+-	c.buffer = nil
+-	if buffer != nil {
+-		buffer.DecRef()
++	buffer := c.takeBuffer()
++	if buffer == nil {
++		return nil
+ 	}
++	buffer.DecRef()
+ 	packet := N.NewPacketBuffer()
+ 	*packet = N.PacketBuffer{
+ 		Buffer:      buffer,
+@@ -197,6 +206,8 @@ func (c *CachedPacketConn) Upstream() any {
+ }
+ 
+ func (c *CachedPacketConn) ReaderReplaceable() bool {
++	c.access.Lock()
++	defer c.access.Unlock()
+ 	return c.buffer == nil
+ }
+ 
+@@ -205,10 +216,9 @@ func (c *CachedPacketConn) WriterReplaceable() bool {
+ }
+ 
+ func (c *CachedPacketConn) Close() error {
+-	if buffer := c.buffer; buffer != nil {
++	if buffer := c.takeBuffer(); buffer != nil {
+ 		buffer.DecRef()
+ 		buffer.Release()
+-		c.buffer = nil
+ 	}
+ 	return c.PacketConn.Close()
+ }
+diff --git a/common/bufio/copy.go b/common/bufio/copy.go
+index 192e349..e02beca 100644
+--- a/common/bufio/copy.go
++++ b/common/bufio/copy.go
+@@ -282,6 +282,10 @@ func WritePacketWithPool(originSource N.PacketReader, destination N.PacketWriter
+ 	options := N.NewReadWaitOptions(nil, destination)
+ 	var notFirstTime bool
+ 	for _, packetBuffer := range packetBuffers {
++		if packetBuffer.Buffer == nil {
++			N.PutPacketBuffer(packetBuffer)
++			continue
++		}
+ 		buffer := options.Copy(packetBuffer.Buffer)
+ 		dataLen := buffer.Len()
+ 		err = destination.WritePacket(buffer, packetBuffer.Destination)

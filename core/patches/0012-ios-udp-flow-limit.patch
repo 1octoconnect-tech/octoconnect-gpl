@@ -1,0 +1,268 @@
+diff --git a/route/conn.go b/route/conn.go
+index 7609cdd..a5816f0 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -33,11 +33,13 @@ type ConnectionManager struct {
+ 	logger      logger.ContextLogger
+ 	access      sync.Mutex
+ 	connections list.List[io.Closer]
++	udpLimiter  *udpFlowLimiter
+ }
+ 
+ func NewConnectionManager(logger logger.ContextLogger) *ConnectionManager {
+ 	return &ConnectionManager{
+-		logger: logger,
++		logger:     logger,
++		udpLimiter: newUDPFlowLimiter(udpFlowLimit()),
+ 	}
+ }
+ 
+@@ -113,11 +115,22 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
+ 
+ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	ctx = adapter.WithContext(ctx, &metadata)
++	udpFlow, err := m.udpLimiter.acquire(conn)
++	if evicted, rejected, ok := m.udpLimiter.report(); ok {
++		m.logger.WarnContext(ctx, "udp limit ", m.udpLimiter.limit, ": closed idle ", evicted, ", rejected ", rejected)
++	}
++	if err != nil {
++		N.CloseOnHandshakeFailure(conn, onClose, err)
++		return
++	}
++	if udpFlow != nil {
++		conn = udpFlow.wrap()
++		onClose = N.AppendClose(onClose, func(error) { udpFlow.release() })
++	}
+ 	var (
+ 		remotePacketConn   net.PacketConn
+ 		remoteConn         net.Conn
+ 		destinationAddress netip.Addr
+-		err                error
+ 	)
+ 	if metadata.UDPConnect {
+ 		parallelDialer, isParallelDialer := this.(dialer.ParallelInterfaceDialer)
+@@ -182,6 +195,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+ 	}
+ 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
+ 	if err != nil {
++		udpFlow.release()
+ 		conn.Close()
+ 		remotePacketConn.Close()
+ 		m.logger.ErrorContext(ctx, "report handshake success: ", err)
+@@ -230,6 +244,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+ 		defer m.access.Unlock()
+ 		m.connections.Remove(element)
+ 	})
++	udpFlow.markEstablished()
+ 	var done atomic.Bool
+ 	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
+ 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
+diff --git a/route/udp_limit_octo.go b/route/udp_limit_octo.go
+new file mode 100644
+index 0000000..501d81e
+--- /dev/null
++++ b/route/udp_limit_octo.go
+@@ -0,0 +1,113 @@
++package route
++
++import (
++	"sync"
++	"sync/atomic"
++	"time"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing/common/bufio"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++const (
++	udpFlowLimitIOS  = 150
++	udpEvictIdle     = 5 * time.Second
++	udpLimitLogEvery = 10 * time.Second
++)
++
++func udpFlowLimit() int {
++	if C.IsIos {
++		return udpFlowLimitIOS
++	}
++	return 0
++}
++
++var errTooManyUDPFlows = E.New("too many UDP flows")
++
++type udpFlowLimiter struct {
++	limit    int
++	access   sync.Mutex
++	flows    map[*udpFlow]struct{}
++	evicted  int
++	rejected int
++	loggedAt time.Time
++}
++
++type udpFlow struct {
++	limiter     *udpFlowLimiter
++	conn        N.PacketConn
++	lastActive  atomic.Int64 // UnixNano
++	established atomic.Bool
++}
++
++func newUDPFlowLimiter(limit int) *udpFlowLimiter {
++	return &udpFlowLimiter{limit: limit, flows: make(map[*udpFlow]struct{})}
++}
++
++func (l *udpFlowLimiter) acquire(conn N.PacketConn) (*udpFlow, error) {
++	if l.limit <= 0 {
++		return nil, nil
++	}
++	now := time.Now()
++	flow := &udpFlow{limiter: l, conn: conn}
++	flow.lastActive.Store(now.UnixNano())
++	var victim *udpFlow
++	l.access.Lock()
++	if len(l.flows) >= l.limit {
++		oldest := now.Add(-udpEvictIdle).UnixNano()
++		for it := range l.flows {
++			if active := it.lastActive.Load(); it.established.Load() && active <= oldest {
++				victim, oldest = it, active
++			}
++		}
++		if victim == nil {
++			l.rejected++
++			l.access.Unlock()
++			return nil, errTooManyUDPFlows
++		}
++		delete(l.flows, victim)
++		l.evicted++
++	}
++	l.flows[flow] = struct{}{}
++	l.access.Unlock()
++	if victim != nil {
++		victim.conn.Close()
++	}
++	return flow, nil
++}
++
++func (l *udpFlowLimiter) report() (evicted int, rejected int, ok bool) {
++	if l.limit <= 0 {
++		return
++	}
++	l.access.Lock()
++	defer l.access.Unlock()
++	if l.evicted+l.rejected == 0 || time.Since(l.loggedAt) < udpLimitLogEvery {
++		return
++	}
++	evicted, rejected, ok = l.evicted, l.rejected, true
++	l.evicted, l.rejected, l.loggedAt = 0, 0, time.Now()
++	return
++}
++
++func (f *udpFlow) wrap() N.PacketConn {
++	touch := []N.CountFunc{func(int64) { f.lastActive.Store(time.Now().UnixNano()) }}
++	return bufio.NewCounterPacketConn(f.conn, touch, touch)
++}
++
++func (f *udpFlow) markEstablished() {
++	if f != nil {
++		f.lastActive.Store(time.Now().UnixNano())
++		f.established.Store(true)
++	}
++}
++
++func (f *udpFlow) release() {
++	if f != nil {
++		f.limiter.access.Lock()
++		delete(f.limiter.flows, f)
++		f.limiter.access.Unlock()
++	}
++}
+diff --git a/route/udp_limit_octo_test.go b/route/udp_limit_octo_test.go
+new file mode 100644
+index 0000000..e3670bc
+--- /dev/null
++++ b/route/udp_limit_octo_test.go
+@@ -0,0 +1,84 @@
++package route
++
++import (
++	"errors"
++	"testing"
++	"time"
++
++	N "github.com/sagernet/sing/common/network"
++)
++
++type closeSpy struct {
++	N.PacketConn
++	closed int
++}
++
++func (c *closeSpy) Close() error { c.closed++; return nil }
++
++func fill(t *testing.T, l *udpFlowLimiter, n int) ([]*udpFlow, []*closeSpy) {
++	var flows []*udpFlow
++	var conns []*closeSpy
++	for i := 0; i < n; i++ {
++		c := &closeSpy{}
++		f, err := l.acquire(c)
++		if err != nil {
++			t.Fatal(err)
++		}
++		f.markEstablished()
++		flows, conns = append(flows, f), append(conns, c)
++	}
++	return flows, conns
++}
++
++func idle(f *udpFlow, d time.Duration) { f.lastActive.Store(time.Now().Add(-d).UnixNano()) }
++
++func TestUDPLimitOff(t *testing.T) {
++	f, err := newUDPFlowLimiter(0).acquire(&closeSpy{})
++	if f != nil || err != nil {
++		t.Fatal(f, err)
++	}
++	f.markEstablished()
++	f.release()
++}
++
++func TestUDPLimitRejectsWhenAllActive(t *testing.T) {
++	l := newUDPFlowLimiter(3)
++	flows, conns := fill(t, l, 3)
++	if _, err := l.acquire(&closeSpy{}); !errors.Is(err, errTooManyUDPFlows) {
++		t.Fatal("ждали отказ:", err)
++	}
++	for _, c := range conns {
++		if c.closed != 0 {
++			t.Fatal("закрыт активный поток")
++		}
++	}
++	flows[0].release()
++	if _, err := l.acquire(&closeSpy{}); err != nil {
++		t.Fatal("место освободилось, а поток отклонён:", err)
++	}
++}
++
++func TestUDPLimitEvictsLongestIdle(t *testing.T) {
++	l := newUDPFlowLimiter(4)
++	flows, conns := fill(t, l, 4)
++	idle(flows[1], 8*time.Second)
++	idle(flows[2], 20*time.Second)
++	idle(flows[3], time.Minute)
++	flows[3].established.Store(false)
++	if _, err := l.acquire(&closeSpy{}); err != nil {
++		t.Fatal(err)
++	}
++	if conns[0].closed+conns[1].closed+conns[3].closed != 0 || conns[2].closed != 1 {
++		t.Fatal("вытеснен не тот поток")
++	}
++	flows[2].release()
++	if len(l.flows) != 4 {
++		t.Fatal("потоков", len(l.flows))
++	}
++	if e, r, ok := l.report(); !ok || e != 1 || r != 0 {
++		t.Fatal("сводка", e, r, ok)
++	}
++	if _, _, ok := l.report(); ok {
++		t.Fatal("сводка повторилась сразу")
++	}
++}

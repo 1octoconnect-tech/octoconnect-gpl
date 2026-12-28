@@ -1,0 +1,17 @@
+diff --git a/transport/wireguard/device_stack.go b/transport/wireguard/device_stack.go
+index a190bab..4dff8aa 100644
+--- a/transport/wireguard/device_stack.go
++++ b/transport/wireguard/device_stack.go
+@@ -61,6 +61,12 @@ func newStackDevice(options DeviceOptions) (*stackDevice, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	rcvOpt := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 512 << 10}
++	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt)
++	sndOpt := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 512 << 10}
++	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt)
++	synRetries := tcpip.TCPSynRetriesOption(3)
++	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &synRetries)
+ 	var (
+ 		inet4Address netip.Addr
+ 		inet6Address netip.Addr

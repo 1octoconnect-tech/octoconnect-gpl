@@ -1,0 +1,105 @@
+diff --git a/send_queue.go b/send_queue.go
+index 09d61b8..7a1646f 100644
+--- a/send_queue.go
++++ b/send_queue.go
+@@ -3,6 +3,7 @@ package quic
+ import (
+ 	"errors"
+ 	"net"
++	"syscall"
+ 
+ 	"github.com/sagernet/quic-go/internal/protocol"
+ )
+@@ -94,7 +95,7 @@ func (h *sendQueue) Run() error {
+ 				// 2. Path MTU discovery,and
+ 				// 3. Eventual detection of loss PingFrame.
+ 				var tooLarge *DatagramTooLargeError
+-				if !isSendMsgSizeErr(err) && !errors.As(err, &tooLarge) {
++				if !isSendMsgSizeErr(err) && !errors.As(err, &tooLarge) && !isTransientSendErr(err) {
+ 					return err
+ 				}
+ 			}
+@@ -107,6 +108,10 @@ func (h *sendQueue) Run() error {
+ 	}
+ }
+ 
++func isTransientSendErr(err error) bool {
++	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN)
++}
++
+ func (h *sendQueue) Close() {
+ 	close(h.closeCalled)
+ 	// wait until the run loop returned
+diff --git a/send_queue_octo_test.go b/send_queue_octo_test.go
+new file mode 100644
+index 0000000..27e85a8
+--- /dev/null
++++ b/send_queue_octo_test.go
+@@ -0,0 +1,67 @@
++package quic
++
++import (
++	"errors"
++	"net"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/quic-go/internal/protocol"
++)
++
++type fakeSendConn struct {
++	errs   []error
++	writes int
++}
++
++func (c *fakeSendConn) Write(b []byte, gsoSize uint16, ecn protocol.ECN) error {
++	c.writes++
++	if len(c.errs) == 0 {
++		return nil
++	}
++	err := c.errs[0]
++	c.errs = c.errs[1:]
++	return err
++}
++func (c *fakeSendConn) WriteTo([]byte, net.Addr) error        { return nil }
++func (c *fakeSendConn) Close() error                          { return nil }
++func (c *fakeSendConn) LocalAddr() net.Addr                   { return nil }
++func (c *fakeSendConn) RemoteAddr() net.Addr                  { return nil }
++func (c *fakeSendConn) SetRemoteAddr(net.Addr)                {}
++func (c *fakeSendConn) ChangeRemoteAddr(net.Addr, packetInfo) {}
++func (c *fakeSendConn) capabilities() connCapabilities        { return connCapabilities{} }
++
++func runQueue(t *testing.T, conn *fakeSendConn, n int) error {
++	t.Helper()
++	q := newSendQueue(conn)
++	done := make(chan error, 1)
++	go func() { done <- q.Run() }()
++	for i := 0; i < n; i++ {
++		q.Send(getPacketBuffer(), 0, protocol.ECNNon)
++	}
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(300 * time.Millisecond):
++		q.Close()
++		return <-done
++	}
++}
++
++func TestSendQueueSurvivesENOBUFS(t *testing.T) {
++	conn := &fakeSendConn{errs: []error{syscall.ENOBUFS, &net.OpError{Op: "write", Err: syscall.EAGAIN}}}
++	if err := runQueue(t, conn, 4); err != nil {
++		t.Fatalf("очередь остановилась: %v", err)
++	}
++	if conn.writes != 4 {
++		t.Fatalf("отправлено %d из 4", conn.writes)
++	}
++}
++
++func TestSendQueueStopsOnRealError(t *testing.T) {
++	conn := &fakeSendConn{errs: []error{syscall.ENETUNREACH}}
++	if err := runQueue(t, conn, 2); !errors.Is(err, syscall.ENETUNREACH) {
++		t.Fatalf("ждали ENETUNREACH, получили %v", err)
++	}
++}

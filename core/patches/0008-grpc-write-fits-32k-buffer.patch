@@ -1,0 +1,123 @@
+diff --git a/transport/v2raygrpc/conn.go b/transport/v2raygrpc/conn.go
+index 8b574c1..2e4f5c3 100644
+--- a/transport/v2raygrpc/conn.go
++++ b/transport/v2raygrpc/conn.go
+@@ -49,12 +49,22 @@ func (c *GRPCConn) Read(b []byte) (n int, err error) {
+ 	return
+ }
+ 
++const maxHunkData = 32*1024 - 16
++
+ func (c *GRPCConn) Write(b []byte) (n int, err error) {
+-	err = baderror.WrapGRPC(c.Send(&Hunk{Data: b}))
+-	if err != nil {
+-		return
++	for len(b) > 0 {
++		chunk := b
++		if len(chunk) > maxHunkData {
++			chunk = chunk[:maxHunkData]
++		}
++		err = baderror.WrapGRPC(c.Send(&Hunk{Data: chunk}))
++		if err != nil {
++			return
++		}
++		n += len(chunk)
++		b = b[len(chunk):]
+ 	}
+-	return len(b), nil
++	return
+ }
+ 
+ func (c *GRPCConn) Close() error {
+diff --git a/transport/v2raygrpc/conn_chunk_octo_test.go b/transport/v2raygrpc/conn_chunk_octo_test.go
+new file mode 100644
+index 0000000..4cb915e
+--- /dev/null
++++ b/transport/v2raygrpc/conn_chunk_octo_test.go
+@@ -0,0 +1,86 @@
++package v2raygrpc
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"net"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++)
++
++type sinkServer struct {
++	UnimplementedGunServiceServer
++	got chan []byte
++	max chan int
++}
++
++func (s *sinkServer) Tun(stream GunService_TunServer) error {
++	var all []byte
++	biggest := 0
++	for {
++		h, err := stream.Recv()
++		if err != nil {
++			break
++		}
++		if len(h.Data) > biggest {
++			biggest = len(h.Data)
++		}
++		all = append(all, h.Data...)
++	}
++	s.got <- all
++	s.max <- biggest
++	return nil
++}
++
++func TestGRPCConnWriteFitsBufferTier(t *testing.T) {
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := grpc.NewServer()
++	ss := &sinkServer{got: make(chan []byte, 1), max: make(chan int, 1)}
++	RegisterGunServiceCustomNameServer(srv, ss, "octo")
++	go srv.Serve(lis)
++	defer srv.Stop()
++
++	cc, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++
++	c, err := openTunStream(context.Background(), cc, "octo")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := make([]byte, 100*1024+7)
++	rand.Read(want)
++	var sent []byte
++	for _, size := range []int{32 * 1024, 64 * 1024, 4103} {
++		n, err := c.Write(want[len(sent) : len(sent)+size])
++		if err != nil || n != size {
++			t.Fatalf("Write(%d) = %d, %v", size, n, err)
++		}
++		sent = want[:len(sent)+size]
++	}
++	if len(sent) != len(want) {
++		t.Fatalf("разметка теста: %d из %d", len(sent), len(want))
++	}
++	c.(*GRPCConn).GunService.(*clientConnWrapper).CloseWrite()
++	select {
++	case got := <-ss.got:
++		if !bytes.Equal(got, want) {
++			t.Fatalf("данные искажены: %d байт вместо %d", len(got), len(want))
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("сервер не дождался конца потока")
++	}
++	if m := <-ss.max; m+4 > 32*1024 {
++		t.Fatalf("кусок %d Б: закодированный — больше 32 КБ, grpc возьмёт буфер на 1 МБ", m)
++	}
++	c.Close()
++}

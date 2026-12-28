@@ -1,0 +1,60 @@
+diff --git a/protocol/wireguard/endpoint.go b/protocol/wireguard/endpoint.go
+index dd91515..015c9cd 100644
+--- a/protocol/wireguard/endpoint.go
++++ b/protocol/wireguard/endpoint.go
+@@ -28,6 +28,16 @@ import (
+ 
+ var _ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
+ 
++var _ adapter.InterfaceUpdateListener = (*Endpoint)(nil)
++
++func (w *Endpoint) InterfaceUpdated() {
++	if err := w.endpoint.BindUpdate(); err != nil {
++		w.logger.Error("network changed: reopen socket: ", err)
++		return
++	}
++	w.logger.Info("network changed: socket reopened on the new network")
++}
++
+ func RegisterEndpoint(registry *endpoint.Registry) {
+ 	endpoint.Register[option.WireGuardEndpointOptions](registry, C.TypeWireGuard, NewEndpoint)
+ }
+diff --git a/protocol/wireguard/outbound.go b/protocol/wireguard/outbound.go
+index 6df8710..6d46ff3 100644
+--- a/protocol/wireguard/outbound.go
++++ b/protocol/wireguard/outbound.go
+@@ -25,6 +25,16 @@ import (
+ 
+ var _ adapter.OutboundWithPreferredRoutes = (*Outbound)(nil)
+ 
++var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
++
++func (w *Outbound) InterfaceUpdated() {
++	if err := w.endpoint.BindUpdate(); err != nil {
++		w.logger.Error("network changed: reopen socket: ", err)
++		return
++	}
++	w.logger.Info("network changed: socket reopened on the new network")
++}
++
+ func RegisterOutbound(registry *outbound.Registry) {
+ 	outbound.Register[option.LegacyWireGuardOutboundOptions](registry, C.TypeWireGuard, NewOutbound)
+ }
+diff --git a/transport/wireguard/endpoint.go b/transport/wireguard/endpoint.go
+index 070b5d6..b871701 100644
+--- a/transport/wireguard/endpoint.go
++++ b/transport/wireguard/endpoint.go
+@@ -252,6 +252,13 @@ func (e *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, rou
+ 	return e.natDevice.CreateDestination(metadata, routeContext, timeout)
+ }
+ 
++func (e *Endpoint) BindUpdate() error {
++	if e.device == nil {
++		return nil
++	}
++	return e.device.BindUpdate()
++}
++
+ func (e *Endpoint) onPauseUpdated(event int) {
+ 	switch event {
+ 	case pause.EventDevicePaused, pause.EventNetworkPause:

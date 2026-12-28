@@ -1,0 +1,130 @@
+diff --git a/include/registry.go b/include/registry.go
+index 1b5e293..d14a76c 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -18,27 +18,19 @@ import (
+ 	"github.com/sagernet/sing-box/dns/transport/multi"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing-box/protocol/anytls"
+ 	"github.com/sagernet/sing-box/protocol/block"
+ 	"github.com/sagernet/sing-box/protocol/direct"
+ 	protocolDNS "github.com/sagernet/sing-box/protocol/dns"
+ 	"github.com/sagernet/sing-box/protocol/group"
+ 	"github.com/sagernet/sing-box/protocol/group/balancer"
+-	"github.com/sagernet/sing-box/protocol/hiddify/dnstt"
+ 	"github.com/sagernet/sing-box/protocol/hiddify/hinvalid"
+ 
+-	"github.com/sagernet/sing-box/protocol/hiddify/xray"
+ 	"github.com/sagernet/sing-box/protocol/http"
+-	"github.com/sagernet/sing-box/protocol/mieru"
+ 	"github.com/sagernet/sing-box/protocol/mixed"
+-	"github.com/sagernet/sing-box/protocol/naive"
+-	"github.com/sagernet/sing-box/protocol/psiphon"
+ 	"github.com/sagernet/sing-box/protocol/redirect"
+ 	"github.com/sagernet/sing-box/protocol/shadowsocks"
+ 	"github.com/sagernet/sing-box/protocol/shadowtls"
+ 	"github.com/sagernet/sing-box/protocol/socks"
+-	"github.com/sagernet/sing-box/protocol/ssh"
+-	"github.com/sagernet/sing-box/protocol/tor"
+ 	"github.com/sagernet/sing-box/protocol/trojan"
+ 	"github.com/sagernet/sing-box/protocol/tun"
+ 	"github.com/sagernet/sing-box/protocol/tunnel"
+@@ -68,16 +60,13 @@ func InboundRegistry() *inbound.Registry {
+ 	shadowsocks.RegisterInbound(registry)
+ 	vmess.RegisterInbound(registry)
+ 	trojan.RegisterInbound(registry)
+-	naive.RegisterInbound(registry)
+ 	shadowtls.RegisterInbound(registry)
+ 	vless.RegisterInbound(registry)
+-	anytls.RegisterInbound(registry)
+-	mieru.RegisterInbound(registry)
+-	ssh.RegisterInbound(registry)
+ 
+ 	registerQUICInbounds(registry)
+ 	registerStubForRemovedInbounds(registry)
+ 
++	registerExtraInbound(registry)
+ 	return registry
+ }
+ 
+@@ -98,22 +87,16 @@ func OutboundRegistry() *outbound.Registry {
+ 	vmess.RegisterOutbound(registry)
+ 	trojan.RegisterOutbound(registry)
+ 	registerNaiveOutbound(registry)
+-	tor.RegisterOutbound(registry)
+-	ssh.RegisterOutbound(registry)
+ 	shadowtls.RegisterOutbound(registry)
+ 	vless.RegisterOutbound(registry)
+-	psiphon.RegisterOutbound(registry)
+-	mieru.RegisterOutbound(registry)
+-	anytls.RegisterOutbound(registry)
+ 	hinvalid.RegisterOutbound(registry)
+-	xray.RegisterOutbound(registry)
+-	dnstt.RegisterOutbound(registry)
+ 	balancer.RegisterLoadBalance(registry)
+ 
+ 	registerQUICOutbounds(registry)
+ 	registerWireGuardOutbound(registry)
+ 	registerStubForRemovedOutbounds(registry)
+ 
++	registerExtraOutbound(registry)
+ 	return registry
+ }
+ 
+diff --git a/include/registry_extra.go b/include/registry_extra.go
+new file mode 100644
+index 0000000..fd62103
+--- /dev/null
++++ b/include/registry_extra.go
+@@ -0,0 +1,33 @@
++//go:build !octo_slim
++
++package include
++
++import (
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/protocol/anytls"
++	"github.com/sagernet/sing-box/protocol/hiddify/dnstt"
++	"github.com/sagernet/sing-box/protocol/hiddify/xray"
++	"github.com/sagernet/sing-box/protocol/mieru"
++	"github.com/sagernet/sing-box/protocol/naive"
++	"github.com/sagernet/sing-box/protocol/psiphon"
++	"github.com/sagernet/sing-box/protocol/ssh"
++	"github.com/sagernet/sing-box/protocol/tor"
++)
++
++func registerExtraInbound(registry *inbound.Registry) {
++	anytls.RegisterInbound(registry)
++	mieru.RegisterInbound(registry)
++	naive.RegisterInbound(registry)
++	ssh.RegisterInbound(registry)
++}
++
++func registerExtraOutbound(registry *outbound.Registry) {
++	anytls.RegisterOutbound(registry)
++	dnstt.RegisterOutbound(registry)
++	xray.RegisterOutbound(registry)
++	mieru.RegisterOutbound(registry)
++	psiphon.RegisterOutbound(registry)
++	ssh.RegisterOutbound(registry)
++	tor.RegisterOutbound(registry)
++}
+diff --git a/include/registry_extra_slim.go b/include/registry_extra_slim.go
+new file mode 100644
+index 0000000..6d2d462
+--- /dev/null
++++ b/include/registry_extra_slim.go
+@@ -0,0 +1,11 @@
++//go:build octo_slim
++
++package include
++
++import (
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/adapter/outbound"
++)
++
++func registerExtraInbound(registry *inbound.Registry)   {}
++func registerExtraOutbound(registry *outbound.Registry) {}

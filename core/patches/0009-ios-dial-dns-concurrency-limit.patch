@@ -1,0 +1,111 @@
+diff --git a/dns/client.go b/dns/client.go
+index d955ca0..a6c0549 100644
+--- a/dns/client.go
++++ b/dns/client.go
+@@ -195,7 +195,16 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
+ 		}
+ 	}
+ 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+-	response, err := transport.Exchange(ctx, message)
++	var (
++		response *dns.Msg
++		err      error
++	)
++	if release, slotErr := acquireExchangeSlot(ctx); slotErr != nil {
++		err = slotErr
++	} else {
++		response, err = transport.Exchange(ctx, message)
++		release()
++	}
+ 	cancel()
+ 	if err != nil {
+ 		var rcodeError RcodeError
+@@ -687,3 +696,32 @@ func FixedResponseMX(id uint16, question dns.Question, records []*net.MX, timeTo
+ 	}
+ 	return &response
+ }
++
++const (
++	exchangeSlotLimit = 32
++	exchangeSlotWait  = time.Second
++)
++
++var exchangeSlots = make(chan struct{}, exchangeSlotLimit)
++
++func acquireExchangeSlot(ctx context.Context) (func(), error) {
++	if !C.IsIos {
++		return func() {}, nil
++	}
++	release := func() { <-exchangeSlots }
++	select {
++	case exchangeSlots <- struct{}{}:
++		return release, nil
++	default:
++	}
++	timer := time.NewTimer(exchangeSlotWait)
++	defer timer.Stop()
++	select {
++	case exchangeSlots <- struct{}{}:
++		return release, nil
++	case <-timer.C:
++		return nil, E.New("dns: too many pending queries")
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
+diff --git a/transport/wireguard/device_stack.go b/transport/wireguard/device_stack.go
+index 4dff8aa..f5016c1 100644
+--- a/transport/wireguard/device_stack.go
++++ b/transport/wireguard/device_stack.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+ 	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
+ 	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-tun"
+ 	"github.com/sagernet/sing-tun/ping"
+@@ -130,6 +131,13 @@ func (w *stackDevice) DialContext(ctx context.Context, network string, destinati
+ 	}
+ 	switch N.NetworkName(network) {
+ 	case N.NetworkTCP:
++		if C.IsIos {
++			release, err := acquireDialSlot(ctx)
++			if err != nil {
++				return nil, err
++			}
++			defer release()
++		}
+ 		tcpConn, err := DialTCPWithBind(ctx, w.stack, bind, addr, networkProtocol)
+ 		if err != nil {
+ 			return nil, err
+@@ -346,3 +354,29 @@ func (ep *wireEndpoint) Close() {
+ 
+ func (ep *wireEndpoint) SetOnCloseAction(f func()) {
+ }
++
++const (
++	dialSlotLimit = 64
++	dialSlotWait  = time.Second
++)
++
++var dialSlots = make(chan struct{}, dialSlotLimit)
++
++func acquireDialSlot(ctx context.Context) (func(), error) {
++	release := func() { <-dialSlots }
++	select {
++	case dialSlots <- struct{}{}:
++		return release, nil
++	default:
++	}
++	timer := time.NewTimer(dialSlotWait)
++	defer timer.Stop()
++	select {
++	case dialSlots <- struct{}{}:
++		return release, nil
++	case <-timer.C:
++		return nil, E.New("wireguard: too many pending connections")
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}

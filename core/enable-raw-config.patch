@@ -1,8 +1,16 @@
+diff --git a/platform/mobile/mobile.go b/platform/mobile/mobile.go
+index a15b9f9..af25a57 100644
 --- a/platform/mobile/mobile.go
 +++ b/platform/mobile/mobile.go
-@@ StartService @@
- 	hcore.StartService(libbox.BaseContext(nil), &hcore.StartRequest{
- 		ConfigPath:    configPath,
- 		ConfigContent: configContent,
+@@ -46,8 +46,9 @@ func Setup(opt *SetupOptions, platformInterface libbox.PlatformInterface) error
+ 
+ func Start(configPath string, configContent string) error {
+ 	_, err := hcore.StartService(libbox.BaseContext(nil), &hcore.StartRequest{
+-		ConfigPath:    configPath,
+-		ConfigContent: configContent,
++		ConfigPath:      configPath,
++		ConfigContent:   configContent,
 +		EnableRawConfig: true,
  	})
+ 	return err
+ }

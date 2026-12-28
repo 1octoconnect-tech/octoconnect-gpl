@@ -1,0 +1,150 @@
+diff --git a/transport/v2raygrpc/client.go b/transport/v2raygrpc/client.go
+index 7cf6aed..307bc27 100644
+--- a/transport/v2raygrpc/client.go
++++ b/transport/v2raygrpc/client.go
+@@ -105,14 +105,20 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	client := NewGunServiceClient(clientConn).(GunServiceCustomNameClient)
++	return openTunStream(ctx, clientConn, c.serviceName)
++}
++
++func openTunStream(ctx context.Context, cc grpc.ClientConnInterface, serviceName string) (net.Conn, error) {
++	client := NewGunServiceClient(cc).(GunServiceCustomNameClient)
+ 	ctx, cancel := common.ContextWithCancelCause(ctx)
+-	stream, err := client.TunCustomName(ctx, c.serviceName)
++	stream, err := client.TunCustomName(ctx, serviceName)
+ 	if err != nil {
+ 		cancel(err)
+ 		return nil, err
+ 	}
+-	return NewGRPCConn(stream), nil
++	conn := NewGRPCConn(stream)
++	conn.cancel = cancel
++	return conn, nil
+ }
+ 
+ func (c *Client) Close() error {
+diff --git a/transport/v2raygrpc/conn.go b/transport/v2raygrpc/conn.go
+index c29da4f..8b574c1 100644
+--- a/transport/v2raygrpc/conn.go
++++ b/transport/v2raygrpc/conn.go
+@@ -1,8 +1,10 @@
+ package v2raygrpc
+ 
+ import (
++	"context"
+ 	"net"
+ 	"os"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing/common/baderror"
+@@ -14,7 +16,9 @@ var _ net.Conn = (*GRPCConn)(nil)
+ 
+ type GRPCConn struct {
+ 	GunService
+-	cache []byte
++	cache     []byte
++	cancel    context.CancelCauseFunc
++	closeOnce sync.Once
+ }
+ 
+ func NewGRPCConn(service GunService) *GRPCConn {
+@@ -54,6 +58,9 @@ func (c *GRPCConn) Write(b []byte) (n int, err error) {
+ }
+ 
+ func (c *GRPCConn) Close() error {
++	if c.cancel != nil {
++		c.closeOnce.Do(func() { c.cancel(net.ErrClosed) })
++	}
+ 	return nil
+ }
+ 
+diff --git a/transport/v2raygrpc/conn_close_octo_test.go b/transport/v2raygrpc/conn_close_octo_test.go
+new file mode 100644
+index 0000000..39c297f
+--- /dev/null
++++ b/transport/v2raygrpc/conn_close_octo_test.go
+@@ -0,0 +1,80 @@
++package v2raygrpc
++
++import (
++	"context"
++	"net"
++	"runtime"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++)
++
++type holdServer struct {
++	UnimplementedGunServiceServer
++	cancelled chan struct{}
++}
++
++func (s *holdServer) Tun(stream GunService_TunServer) error {
++	<-stream.Context().Done()
++	s.cancelled <- struct{}{}
++	return nil
++}
++
++func TestGRPCConnCloseCancelsStream(t *testing.T) {
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := grpc.NewServer()
++	hs := &holdServer{cancelled: make(chan struct{}, 64)}
++	RegisterGunServiceCustomNameServer(srv, hs, "octo")
++	go srv.Serve(lis)
++	defer srv.Stop()
++
++	cc, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++
++	warm, err := openTunStream(context.Background(), cc, "octo")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = warm.Write([]byte("x")); err != nil {
++		t.Fatal(err)
++	}
++	warm.Close()
++	<-hs.cancelled
++	time.Sleep(200 * time.Millisecond)
++	before := runtime.NumGoroutine()
++
++	const n = 20
++	for i := 0; i < n; i++ {
++		c, err := openTunStream(context.Background(), cc, "octo")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = c.Write([]byte("x")); err != nil {
++			t.Fatal(err)
++		}
++		c.Close()
++		c.Close()
++	}
++	for i := 0; i < n; i++ {
++		select {
++		case <-hs.cancelled:
++		case <-time.After(3 * time.Second):
++			t.Fatalf("сервер не увидел отмену потока %d из %d", i+1, n)
++		}
++	}
++	deadline := time.Now().Add(3 * time.Second)
++	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
++		time.Sleep(50 * time.Millisecond)
++	}
++	if g := runtime.NumGoroutine(); g > before+2 {
++		t.Fatalf("горутины не освободились: было %d, стало %d после %d закрытых потоков", before, g, n)
++	}
++}

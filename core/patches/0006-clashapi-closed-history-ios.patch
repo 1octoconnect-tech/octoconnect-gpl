@@ -1,0 +1,18 @@
+diff --git a/experimental/clashapi/trafficontrol/manager.go b/experimental/clashapi/trafficontrol/manager.go
+index ba9bc36..a0848c9 100644
+--- a/experimental/clashapi/trafficontrol/manager.go
++++ b/experimental/clashapi/trafficontrol/manager.go
+@@ -33,7 +33,12 @@ type ConnectionEvent struct {
+ 	ClosedAt      time.Time
+ }
+ 
+-const closedConnectionsLimit = 1000
++var closedConnectionsLimit = func() int {
++	if runtime.GOOS == "ios" {
++		return 50
++	}
++	return 1000
++}()
+ 
+ type Manager struct {
+ 	uploadTotal             atomic.Int64

@@ -1,0 +1,184 @@
+diff --git a/common/conntrack/killer.go b/common/conntrack/killer.go
+index e0a71e5..930b798 100644
+--- a/common/conntrack/killer.go
++++ b/common/conntrack/killer.go
+@@ -2,6 +2,8 @@ package conntrack
+ 
+ import (
+ 	runtimeDebug "runtime/debug"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -11,6 +13,7 @@ import (
+ var (
+ 	KillerEnabled   bool
+ 	MemoryLimit     uint64
++	SoftLimit       uint64
+ 	killerLastCheck time.Time
+ )
+ 
+@@ -18,6 +21,13 @@ func KillerCheck() error {
+ 	if !KillerEnabled {
+ 		return nil
+ 	}
++	if watchdogRunning.Load() {
++		if SoftLimit > 0 && lastFootprint.Load() > SoftLimit {
++			WatchdogRefused.Add(1)
++			return E.New("out of memory")
++		}
++		return nil
++	}
+ 	nowTime := time.Now()
+ 	if nowTime.Sub(killerLastCheck) < 3*time.Second {
+ 		return nil
+@@ -33,3 +43,51 @@ func KillerCheck() error {
+ 	}
+ 	return nil
+ }
++
++var (
++	watchdogOnce    sync.Once
++	watchdogRunning atomic.Bool
++	lastFootprint   atomic.Uint64
++	WatchdogKills   atomic.Int64
++	WatchdogRefused atomic.Int64
++)
++
++func StartWatchdog() {
++	watchdogOnce.Do(func() {
++		watchdogRunning.Store(true)
++		go func() {
++			var cooldownUntil, freedAt, softSince time.Time
++			for {
++				interval := time.Second
++				if KillerEnabled && MemoryLimit > 0 {
++					now := time.Now()
++					used := memory.Total()
++					lastFootprint.Store(used)
++					if SoftLimit == 0 || used <= SoftLimit {
++						softSince = time.Time{}
++					} else if softSince.IsZero() {
++						softSince = now
++					}
++					stuck := !softSince.IsZero() && now.Sub(softSince) >= 10*time.Second
++					switch {
++					case (used > MemoryLimit || stuck) && !now.Before(cooldownUntil):
++						WatchdogKills.Add(1)
++						Close()
++						runtimeDebug.FreeOSMemory()
++						cooldownUntil = now.Add(3 * time.Second)
++						softSince = time.Time{}
++					case SoftLimit > 0 && used > SoftLimit && now.Sub(freedAt) >= 5*time.Second:
++						runtimeDebug.FreeOSMemory()
++						freedAt = now
++					}
++					if SoftLimit > 0 && used+3<<20 > SoftLimit {
++						interval = 200 * time.Millisecond
++					}
++				} else {
++					lastFootprint.Store(0)
++				}
++				time.Sleep(interval)
++			}
++		}()
++	})
++}
+diff --git a/common/conntrack/watchdog_octo_test.go b/common/conntrack/watchdog_octo_test.go
+new file mode 100644
+index 0000000..4e049dd
+--- /dev/null
++++ b/common/conntrack/watchdog_octo_test.go
+@@ -0,0 +1,60 @@
++//go:build with_conntrack
++
++package conntrack
++
++import (
++	"net"
++	"testing"
++	"time"
++)
++
++func TestWatchdogClosesWithoutNewConnections(t *testing.T) {
++	a, b := net.Pipe()
++	defer b.Close()
++	c, err := NewConn(a)
++	if err != nil {
++		t.Fatal(err)
++	}
++	KillerEnabled, MemoryLimit = true, 1
++	defer func() { KillerEnabled, MemoryLimit = false, 0 }()
++	before := WatchdogKills.Load()
++	StartWatchdog()
++	deadline := time.Now().Add(3 * time.Second)
++	for WatchdogKills.Load() == before && time.Now().Before(deadline) {
++		time.Sleep(50 * time.Millisecond)
++	}
++	if WatchdogKills.Load() == before {
++		t.Fatal("сторож не сработал за 3 с")
++	}
++	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
++	if _, err := c.Write([]byte("x")); err == nil {
++		t.Fatal("соединение не закрыто")
++	}
++}
++
++func TestWatchdogSoftLimitRefusesNewConnections(t *testing.T) {
++	a, b := net.Pipe()
++	defer b.Close()
++	c, err := NewConn(a)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	KillerEnabled, MemoryLimit, SoftLimit = true, 1<<40, 1
++	defer func() { KillerEnabled, MemoryLimit, SoftLimit = false, 0, 0 }()
++	StartWatchdog()
++	deadline := time.Now().Add(3 * time.Second)
++	for lastFootprint.Load() == 0 && time.Now().Before(deadline) {
++		time.Sleep(50 * time.Millisecond)
++	}
++	x, y := net.Pipe()
++	defer y.Close()
++	if _, err := NewConn(x); err == nil {
++		t.Fatal("новое соединение выше мягкого порога не отклонено")
++	}
++	go func() { _, _ = b.Read(make([]byte, 1)) }()
++	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
++	if _, err := c.Write([]byte("x")); err != nil {
++		t.Fatal("открытое соединение закрыто раньше 10 с:", err)
++	}
++}
+diff --git a/experimental/libbox/memory.go b/experimental/libbox/memory.go
+index b10c670..c11a8d4 100644
+--- a/experimental/libbox/memory.go
++++ b/experimental/libbox/memory.go
+@@ -2,6 +2,7 @@ package libbox
+ 
+ import (
+ 	"math"
++	"runtime"
+ 	runtimeDebug "runtime/debug"
+ 
+ 	"github.com/sagernet/sing-box/common/conntrack"
+@@ -10,11 +11,18 @@ import (
+ func SetMemoryLimit(enabled bool) {
+ 	const memoryLimit = 45 * 1024 * 1024
+ 	const memoryLimitGo = memoryLimit / 1.5
++	const watchdogSoftLimit = 45*1024*1024 + 512*1024
++	const watchdogLimit = 46*1024*1024 + 512*1024
+ 	if enabled {
+ 		runtimeDebug.SetGCPercent(10)
+ 		runtimeDebug.SetMemoryLimit(memoryLimitGo)
+ 		conntrack.KillerEnabled = true
+ 		conntrack.MemoryLimit = memoryLimit
++		if runtime.GOOS == "ios" {
++			conntrack.MemoryLimit = watchdogLimit
++			conntrack.SoftLimit = watchdogSoftLimit
++			conntrack.StartWatchdog()
++		}
+ 	} else {
+ 		runtimeDebug.SetGCPercent(100)
+ 		runtimeDebug.SetMemoryLimit(math.MaxInt64)

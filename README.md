@@ -13,7 +13,8 @@ GNU General Public License, version 3.
 | `ios/HiddifyPacketTunnel/` | iOS Network Extension (`NEPacketTunnelProvider`) that hosts the sing-box core and bridges it to the system tunnel. |
 | `android/app/src/main/kotlin/com/hiddify/hiddify/` | Android service layer that runs the sing-box core (derived from [hiddify-app](https://github.com/hiddify/hiddify-app)). |
 | `android/app/src/main/protos/` | gRPC/proto definitions of the hiddify-core control API. |
-| `core/enable-raw-config.patch` | The single patch applied on top of hiddify-core v4.1.0 (see `core/README.md`). |
+| `core/enable-raw-config.patch` | Raw-config patch for hiddify-core v4.1.0 (iOS). |
+| `core/patches/` | Patches for sing-box, quic-go, sing-quic and sing (see `core/README.md`). |
 | `LICENSE` | GNU General Public License, version 3. |
 | `NOTICE` | Third-party attribution. |
 
@@ -26,7 +27,7 @@ at arm's length (over IPC) and is not distributed under this license.
 ## Building the core
 
 See [`core/README.md`](core/README.md). In short: clone hiddify-core `v4.1.0`,
-apply `core/enable-raw-config.patch`, and build the mobile bindings with
+apply the patches listed there, and build the mobile bindings with
 `gomobile` (`HiddifyCore.xcframework` for iOS, `hiddify-core.aar` for Android).
 
 ## Upstream
