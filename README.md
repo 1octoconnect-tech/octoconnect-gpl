@@ -11,6 +11,7 @@ GNU General Public License, version 3.
 | Path | Description |
 |------|-------------|
 | `ios/HiddifyPacketTunnel/` | iOS Network Extension (`NEPacketTunnelProvider`) that hosts the sing-box core and bridges it to the system tunnel. |
+| `ios/Shared/` | Swift sources shared with the app and compiled into the extension. |
 | `android/app/src/main/kotlin/com/hiddify/hiddify/` | Android service layer that runs the sing-box core (derived from [hiddify-app](https://github.com/hiddify/hiddify-app)). |
 | `android/app/src/main/protos/` | gRPC/proto definitions of the hiddify-core control API. |
 | `core/enable-raw-config.patch` | Raw-config patch for hiddify-core v4.1.0 (iOS). |

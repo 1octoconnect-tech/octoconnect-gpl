@@ -8,20 +8,20 @@ struct TrafficReaderUpdate: Codable {
 }
 
 class TrafficReader {
-    private var task: URLSessionWebSocketTask!
+    private var task: URLSessionWebSocketTask?
     private let callback: (TrafficReaderUpdate) -> ()
 
     init(onUpdate: @escaping (TrafficReaderUpdate) -> ()) {
         NSLog("H?D2")
         self.callback = onUpdate
         Task(priority: .background) { [weak self] () in
-            await self?.setup()
+            await self?.setup(initialDelay: 5_000_000_000)
         }
     }
 
-    private func setup() async {
+    private func setup(initialDelay: UInt64) async {
         NSLog("H?D1")
-        try? await Task.sleep(nanoseconds: 5_000_000_000)
+        try? await Task.sleep(nanoseconds: initialDelay)
 
         while true {
             do {
@@ -33,20 +33,26 @@ class TrafficReader {
             } catch {
 
             }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
         let task = URLSession.shared.webSocketTask(with: URL(string: "ws://127.0.0.1:10864/traffic")!)
+        self.task?.cancel(with: .goingAway, reason: nil)
         self.task = task
         read()
         task.resume()
     }
 
     private func read() {
-        NSLog("H?D3")
-        task.receive { [weak self] result in
+
+        task?.receive { [weak self] result in
             switch result {
             case .failure(_):
-                break
+
+                Task(priority: .background) { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    await self?.setup(initialDelay: 0)
+                }
             case .success(let message):
                 switch message {
                 case .string(let message):

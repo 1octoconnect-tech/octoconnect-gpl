@@ -85,6 +85,9 @@ object Settings {
         set(value) =
             preferences.edit().putBoolean(SettingsKey.SYSTEM_PROXY_ENABLED, value).apply()
 
+    val connectOnLaunch: Boolean
+        get() = preferences.getBoolean(SettingsKey.CONNECT_ON_LAUNCH, false)
+
     var startedByUser: Boolean
         get() = preferences.getBoolean(SettingsKey.STARTED_BY_USER, false)
         set(value) = preferences.edit().putBoolean(SettingsKey.STARTED_BY_USER, value).apply()

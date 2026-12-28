@@ -33,9 +33,15 @@ enum LiveActivityFromTunnel {
 
     request.timeoutInterval = 5
 
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.connectionProxyDictionary = [:]
+    cfg.waitsForConnectivity = false
+    cfg.timeoutIntervalForRequest = 5
+    let session = URLSession(configuration: cfg)
+
     let semaphore = DispatchSemaphore(value: 0)
     var outcome = "ответа не дождались"
-    URLSession.shared.dataTask(with: request) { _, response, error in
+    session.dataTask(with: request) { _, response, error in
       if let error {
         outcome = "не дошло: " + error.localizedDescription
       } else if let code = (response as? HTTPURLResponse)?.statusCode {
@@ -44,6 +50,7 @@ enum LiveActivityFromTunnel {
       semaphore.signal()
     }.resume()
     _ = semaphore.wait(timeout: .now() + 6)
+    session.finishTasksAndInvalidate()
     trace(outcome)
   }
 

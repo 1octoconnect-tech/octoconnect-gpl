@@ -15,7 +15,7 @@ enum DisconnectNotifier {
     static func networkLost() {
         lock.lock(); defer { lock.unlock() }
         if pending != nil { return }
-        let work = DispatchWorkItem { deliver() }
+        let work = DispatchWorkItem { deliver(.networkLost) }
         pending = work
         DispatchQueue.global().asyncAfter(deadline: .now() + outageDelay, execute: work)
     }
@@ -31,19 +31,33 @@ enum DisconnectNotifier {
     static func notifyIfBroken(_ reason: NEProviderStopReason) {
         switch reason {
         case .providerFailed, .connectionFailed, .unrecoverableNetworkChange:
-            deliver()
+            deliver(.broken)
         default:
             break
         }
     }
 
-    private static func deliver() {
+    enum Kind {
+        case networkLost
+        case broken
+    }
+
+    private static func deliver(_ kind: Kind) {
         lock.lock(); pending = nil; lock.unlock()
 
         let store = UserDefaults(suiteName: OctoActivityShared.appGroup)
-        let title = store?.string(forKey: "octo.notif.disconnectTitle") ?? "OCTO VPN"
-        let body = store?.string(forKey: "octo.notif.disconnectBody")
-            ?? "Соединение разорвано. Откройте приложение, чтобы переподключиться."
+        let title: String
+        let body: String
+        switch kind {
+        case .networkLost:
+            title = store?.string(forKey: "octo.notif.networkLostTitle") ?? "Нет сети"
+            body = store?.string(forKey: "octo.notif.networkLostBody")
+                ?? "VPN остаётся включённым и восстановится сам, когда связь вернётся. Ничего нажимать не нужно."
+        case .broken:
+            title = store?.string(forKey: "octo.notif.disconnectTitle") ?? "OCTO VPN"
+            body = store?.string(forKey: "octo.notif.disconnectBody")
+                ?? "Соединение разорвано. Откройте приложение, чтобы переподключиться."
+        }
 
         let content = UNMutableNotificationContent()
         content.title = title

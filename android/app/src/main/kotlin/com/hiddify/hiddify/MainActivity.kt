@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.Context
 import android.net.VpnService
 import android.os.Build
 import android.util.Log
@@ -29,9 +30,12 @@ import com.hiddify.core.api.v2.hcore.StartRequest
 import com.hiddify.hiddify.utils.GrpcClientProvider
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.LinkedList
+
+@Volatile private var memPeakMB = 0.0
 
 class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     companion object {
@@ -155,6 +159,51 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
         }
     }
 
+    private fun networkFingerprint(): String? {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val wifi = cm.allNetworks.firstOrNull { n ->
+                val c = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
+                c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+            } ?: return null
+            val lp = cm.getLinkProperties(wifi) ?: return null
+            val parts = sortedSetOf<String>()
+            lp.linkAddresses.forEach { la ->
+                subnetOf(la.address, la.prefixLength)?.let { parts += "n:$it/${la.prefixLength}" }
+            }
+            lp.routes.forEach { r ->
+                if (r.hasGateway()) r.gateway?.hostAddress?.let { parts += "g:$it" }
+            }
+            lp.dnsServers.forEach { d -> d.hostAddress?.let { parts += "d:$it" } }
+            if (parts.isEmpty()) null else sha256(parts.joinToString("|"))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun subnetOf(addr: java.net.InetAddress, prefix: Int): String? {
+        return try {
+            val bytes = addr.address.copyOf()
+            for (i in bytes.indices) {
+                val bitsLeft = prefix - i * 8
+                bytes[i] = when {
+                    bitsLeft >= 8 -> bytes[i]
+                    bitsLeft <= 0 -> 0
+                    else -> (bytes[i].toInt() and (0xFF shl (8 - bitsLeft))).toByte()
+                }
+            }
+            java.net.InetAddress.getByAddress(bytes).hostAddress
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sha256(v: String): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest(v.toByteArray())
+        return d.joinToString("") { "%02x".format(it) }.substring(0, 16)
+    }
+
     private fun setupOctoBridge(flutterEngine: FlutterEngine) {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.app.octovpn/singbox")
             .setMethodCallHandler { call, result ->
@@ -165,28 +214,65 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
                         Settings.tempDir = cacheDir.path
                         result.success(null)
                     }
+                    "networkFingerprint" -> result.success(networkFingerprint())
+                    "processMemory" -> {
+
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val mi = android.os.Debug.MemoryInfo()
+                            android.os.Debug.getMemoryInfo(mi)
+                            val mb = mi.totalPss / 1024.0
+                            if (mb > memPeakMB) memPeakMB = mb
+                            withContext(Dispatchers.Main) {
+                                result.success(mapOf("mb" to mb, "peak" to memPeakMB))
+                            }
+                        }
+                    }
                     "requestPermission" -> {
 
                         result.success(true)
                     }
                     "start" -> {
-                        try {
-                            val config = call.argument<String>("config") ?: ""
-                            val f = File(filesDir, "octo-config.json")
-                            f.writeText(config)
-                            Settings.activeConfigPath = f.path
-                            Settings.activeProfileName = "octo"
-                            Settings.serviceMode = ServiceMode.VPN
-                            Settings.startCoreAfterStartingService = true
-                            startService()
-                            result.success(null)
-                        } catch (e: Exception) {
-                            result.error("start_failed", e.message, null)
+                        memPeakMB = 0.0
+                        val config = call.argument<String>("config") ?: ""
+                        lifecycleScope.launch(Dispatchers.IO) {
+
+                            var waited = 0L
+                            while (BoxService.stopping && waited < 8000L) {
+                                delay(100L)
+                                waited += 100L
+                            }
+                            val note = when {
+                                BoxService.stopping -> "остановка не закончилась за 8 с — стартуем всё равно"
+                                waited > 0 -> "ждали остановку $waited мс (${BoxService.lastStopNote})"
+                                else -> ""
+                            }
+                            try {
+                                val f = File(filesDir, "octo-config.json")
+                                f.writeText(config)
+                                Settings.activeConfigPath = f.path
+                                Settings.activeProfileName = "octo"
+                                Settings.serviceMode = ServiceMode.VPN
+                                Settings.startCoreAfterStartingService = true
+                                withContext(Dispatchers.Main) {
+                                    startService()
+                                    result.success(note)
+                                }
+                            } catch (e: Exception) {
+                                withContext(Dispatchers.Main) {
+                                    result.error("start_failed", e.message, null)
+                                }
+                            }
                         }
                     }
                     "stop" -> {
-                        BoxService.stop()
+
+                        if (BoxService.isRunning) BoxService.stopping = true
+                        BoxService.stop("приложение: " + (call.argument<String>("reason") ?: "без причины"))
                         result.success(null)
+                    }
+                    "coreNotes" -> {
+                        result.success("остановка: ${BoxService.lastStopNote.ifEmpty { "—" }}; " +
+                                "старт: ${BoxService.lastStartNote.ifEmpty { "—" }}")
                     }
                     "selectOutbound" -> {
                         val group = call.argument<String>("group") ?: ""

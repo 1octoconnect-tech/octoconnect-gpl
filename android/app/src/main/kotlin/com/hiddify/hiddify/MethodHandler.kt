@@ -136,7 +136,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                             Log.w(TAG, "service is not running")
 
                         }
-                        BoxService.stop()
+                        BoxService.stop("команда Hiddify-канала")
                         success(true)
                     }
                 }

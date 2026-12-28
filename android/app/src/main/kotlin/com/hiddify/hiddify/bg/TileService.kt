@@ -55,7 +55,7 @@ class TileService : TileService(), ServiceConnection.Callback {
                 }
             }
             Status.Started -> {
-                BoxService.stop()
+                BoxService.stop("плитка в шторке")
                 qsTile?.apply {
                     state = Tile.STATE_INACTIVE
                     updateTile()

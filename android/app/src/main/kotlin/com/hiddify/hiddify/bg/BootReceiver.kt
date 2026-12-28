@@ -21,7 +21,8 @@ class BootReceiver : BroadcastReceiver() {
             else -> return
         }
         GlobalScope.launch(Dispatchers.IO) {
-            if (Settings.startedByUser) {
+
+            if (Settings.connectOnLaunch || Settings.startedByUser) {
                 withContext(Dispatchers.Main) {
                     Settings.startCoreAfterStartingService=true
                     BoxService.start()

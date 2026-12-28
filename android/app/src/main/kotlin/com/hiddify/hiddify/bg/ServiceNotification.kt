@@ -127,7 +127,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                     service, 0,
                     Intent(Action.SERVICE_CLOSE).setPackage(
                         Application.application.packageName
-                    ),
+                    ).putExtra("reason", "кнопка в уведомлении"),
                     flags
                 )
             ).build()

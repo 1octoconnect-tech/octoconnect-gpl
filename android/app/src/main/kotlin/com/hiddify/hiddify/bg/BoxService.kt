@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
@@ -46,10 +47,17 @@ import com.hiddify.hiddify.constant.Bugs
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URL
 import java.io.File
 
 class BoxService(
@@ -61,6 +69,26 @@ class BoxService(
         private const val TAG = "A/BoxService"
 
         private var initializeOnce = false
+
+        @Volatile
+        @JvmStatic
+        var isRunning = false
+            private set
+
+        @Volatile
+        @JvmStatic
+        var stopping = false
+            internal set
+
+        @Volatile
+        @JvmStatic
+        var lastStopNote = ""
+            internal set
+
+        @Volatile
+        @JvmStatic
+        var lastStartNote = ""
+            internal set
         private lateinit var workingDir: File
         private fun initialize() {
             System.setProperty("GODEBUG", "efence=1,stacktraceback=2");
@@ -91,11 +119,12 @@ class BoxService(
             ContextCompat.startForegroundService(Application.application, intent)
         }
 
-        fun stop() {
+        fun stop(reason: String = "команда из приложения") {
+            OctoEvents.note("VPN: просим остановить — $reason")
             Application.application.sendBroadcast(
                     Intent(Action.SERVICE_CLOSE).setPackage(
                             Application.application.packageName
-                    )
+                    ).putExtra("reason", reason)
             )
         }
 
@@ -108,12 +137,13 @@ class BoxService(
     private val notification = ServiceNotification(status, service)
 
     private var commandServer: CommandServer? = null
+    private var keepAlive: Job? = null
     private var receiverRegistered = false
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Action.SERVICE_CLOSE -> {
-                    stopService()
+                    stopService(intent.getStringExtra("reason") ?: "команда отключить (без причины)")
                 }
 
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
@@ -168,6 +198,7 @@ class BoxService(
                 stopAndAlert(Alert.CreateService, e.message)
                 return
             }
+            isRunning = true
             status.postValue(Status.Started)
 
             if (Settings.startCoreAfterStartingService){
@@ -211,9 +242,35 @@ class BoxService(
                 notification.show(activeProfileName, R.string.status_started)
             }
             notification.start()
+            startKeepAlive()
         } catch (e: Exception) {
             stopAndAlert(Alert.StartService, e.message)
             return
+        }
+    }
+
+    private fun startKeepAlive() {
+        keepAlive?.cancel()
+        keepAlive = GlobalScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(15 * 60 * 1000L)
+                if (!isActive) break
+                pokeChannel()
+            }
+        }
+    }
+
+    private fun pokeChannel() {
+        try {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 2334))
+            val conn = URL("http://cp.cloudflare.com/generate_204")
+                .openConnection(proxy) as HttpURLConnection
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.requestMethod = "GET"
+            conn.inputStream.use { it.read() }
+            conn.disconnect()
+        } catch (_: Exception) {
         }
     }
 
@@ -251,39 +308,67 @@ class BoxService(
         if (Application.powerManager.isDeviceIdleMode) {
 
         } else {
-            Mobile.wake()
+
+            GlobalScope.launch(Dispatchers.IO) {
+                val t0 = SystemClock.elapsedRealtime()
+                val waking = GlobalScope.launch(Dispatchers.IO) { runCatching { Mobile.wake() } }
+                val ok = withTimeoutOrNull(5000) { waking.join() } != null
+                val ms = SystemClock.elapsedRealtime() - t0
+                if (!ok) OctoEvents.note("ядро: НЕ ответило на пробуждение за 5 с — похоже, зависло")
+                else if (ms > 500) OctoEvents.note("ядро: пробуждение заняло $ms мс")
+                if (!ok) {
+                    waking.join()
+                    OctoEvents.note("ядро: ответило на пробуждение через ${SystemClock.elapsedRealtime() - t0} мс")
+                }
+            }
 
         }
     }
 
-    private fun stopService() {
-        if (status.value == Status.Stopped) return
-        status.value = Status.Stopping
-        if (receiverRegistered) {
-            service.unregisterReceiver(receiver)
-            receiverRegistered = false
+    private fun stopService(reason: String) {
+        OctoEvents.note("VPN: остановка (${status.value}) — $reason")
+        if (status.value == Status.Stopped) {
+            stopping = false
+            return
         }
-        notification.close()
+        stopping = true
+        status.value = Status.Stopping
+        keepAlive?.cancel()
+        keepAlive = null
         GlobalScope.launch(Dispatchers.IO) {
-            val pfd = fileDescriptor
-            if (pfd != null) {
-                pfd.close()
+            try {
+                runCatching { fileDescriptor?.close() }
                 fileDescriptor = null
-            }
+                runCatching { DefaultNetworkMonitor.stop() }
+                Settings.startedByUser = false
 
-            DefaultNetworkMonitor.stop()
-
-            Settings.startedByUser = false
-            withContext(Dispatchers.Main) {
-                Mobile.close(4L)
-                status.value = Status.Stopped
-                service.stopSelf()
+                val closing = GlobalScope.launch(Dispatchers.IO) {
+                    runCatching { Mobile.close(4L) }
+                }
+                val t0 = SystemClock.elapsedRealtime()
+                val closed = withTimeoutOrNull(5000) { closing.join() } != null
+                val ms = SystemClock.elapsedRealtime() - t0
+                lastStopNote = if (closed) "ядро закрылось за $ms мс"
+                    else "ядро НЕ закрылось за 5 с — туннель снят без него"
+                OctoEvents.note("VPN: $lastStopNote")
+            } finally {
+                withContext(Dispatchers.Main) {
+                    if (receiverRegistered) {
+                        runCatching { service.unregisterReceiver(receiver) }
+                        receiverRegistered = false
+                    }
+                    notification.close()
+                    isRunning = false
+                    status.value = Status.Stopped
+                    stopping = false
+                    service.stopSelf()
+                }
             }
-            notification.close()
         }
     }
 
     private suspend fun stopAndAlert(type: Alert, message: String? = null) {
+        OctoEvents.note("VPN: остановлен с ошибкой ${type.name}${if (message.isNullOrBlank()) "" else " — $message"}")
         Settings.startedByUser = false
         withContext(Dispatchers.Main) {
             if (receiverRegistered) {
@@ -294,6 +379,7 @@ class BoxService(
             binder.broadcast { callback ->
                 callback.onServiceAlert(type.ordinal, message)
             }
+            isRunning = false
             status.value = Status.Stopped
         }
     }
@@ -301,7 +387,13 @@ class BoxService(
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
     internal fun onStartCommand(): Int {
-        if (status.value != Status.Stopped) return Service.START_NOT_STICKY
+        if (status.value != Status.Stopped) {
+            lastStartNote = "старт пропущен: служба в состоянии ${status.value}"
+            OctoEvents.note("VPN: $lastStartNote")
+            return Service.START_NOT_STICKY
+        }
+        lastStartNote = "старт принят"
+        OctoEvents.note("VPN: старт принят")
         status.value = Status.Starting
 
         if (!receiverRegistered) {
@@ -328,11 +420,12 @@ class BoxService(
     }
 
     fun onDestroy() {
+        OctoEvents.note("VPN: служба уничтожена (состояние ${status.value})")
         binder.close()
     }
 
     fun onRevoke() {
-        stopService()
+        stopService("система отозвала VPN (другой VPN включён или разрешение снято в настройках)")
     }
 
     internal fun sendNotification(notification: Notification) {
